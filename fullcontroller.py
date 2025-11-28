@@ -642,10 +642,10 @@ def forward_ip_packet(packet_in, event, dst_ip, next_hop, router_state, ip_packe
     msg.actions.append(of.ofp_action_output(port=out_port))
     
     event.connection.send(msg)
-    log.info("[%s] Forwarded to dst=%s via next_hop=%s (MAC:%s, port:%d)" % 
+    log.info("[%s] Forwarded to dst=%s via next_hop=%s (MAC:%s, port:%d)" %
              (router_state.name, dst_ip, next_hop, dst_mac, out_port))
     
-    # Install forward flow (match dl_type, nw_dst, optionally nw_proto)
+    # Extract info for flows
     ip_proto = None
     src_ip_str = None
     eth_src = None
@@ -655,35 +655,41 @@ def forward_ip_packet(packet_in, event, dst_ip, next_hop, router_state, ip_packe
         src_ip_str = str(ip_packet.srcip)
     if packet is not None:
         eth_src = packet.src
-    # determine in_port to reach original source (for reverse flow)
     if src_ip_str and src_ip_str in router_state.ip_to_port:
         in_port = router_state.ip_to_port[src_ip_str]
     
-    install_flow(event, dst_ip, dst_mac, src_mac, out_port, router_state, ip_proto=ip_proto)
-
-    # Try to install reverse flow: packets destined to src_ip should be sent back to original host
+    # Install forward flow (match dl_type, nw_dst, nw_src, optionally nw_proto)
+    if src_ip_str:
+        install_flow(event, src_ip=src_ip_str, dst_ip=dst_ip, dst_mac=dst_mac, src_mac=src_mac,
+                     out_port=out_port, router_state=router_state, ip_proto=ip_proto)
+    else:
+        install_flow(event, src_ip=None, dst_ip=dst_ip, dst_mac=dst_mac, src_mac=src_mac,
+                     out_port=out_port, router_state=router_state, ip_proto=ip_proto)
+    
+    # Install reverse flow: packets destined to src_ip should be sent back
     if src_ip_str and eth_src and in_port:
-        # Find router MAC for the interface towards the source (gateway for src network)
         src_route = find_route(router_state, src_ip_str)
         if src_route:
             src_gateway = src_route['gateway']
             router_src_mac = router_state.interfaces.get(src_gateway)
             if router_src_mac:
-                # reverse: match dst=src_ip_str, set src=router_mac, dst=eth_src, out=in_port
                 install_flow(
                     event,
-                    src_ip_str,         # match destination = original source IP
-                    eth_src,            # dst mac should be original host MAC
-                    router_src_mac,     # set_src to router's MAC on that interface
-                    in_port,
-                    router_state,
+                    src_ip=dst_ip,          # match source IP = original destination
+                    dst_ip=src_ip_str,      # match destination = original source
+                    dst_mac=eth_src,        # set destination MAC = original host MAC
+                    src_mac=router_src_mac, # set source MAC = router MAC
+                    out_port=in_port,
+                    router_state=router_state,
                     ip_proto=ip_proto,
                     reverse=True
                 )
             else:
-                log.debug("[%s] Cannot determine router MAC for reverse flow towards %s" % (router_state.name, src_ip_str))
+                log.debug("[%s] Cannot determine router MAC for reverse flow towards %s" %
+                          (router_state.name, src_ip_str))
         else:
-            log.debug("[%s] No route to source %s when installing reverse flow" % (router_state.name, src_ip_str))
+            log.debug("[%s] No route to source %s when installing reverse flow" %
+                      (router_state.name, src_ip_str))
     else:
         log.debug("[%s] Not enough info to install reverse flow (src_ip=%s, eth_src=%s, in_port=%s)" %
                   (router_state.name, src_ip_str, eth_src, in_port))
@@ -760,7 +766,7 @@ def send_icmp_unreachable(ip_packet, packet, packet_in, event, router_state):
 # FLOW MOD
 # ==============================================
 
-def install_flow(event, dst_ip, dst_mac, src_mac, out_port, router_state, ip_proto=None, reverse=False):
+def install_flow(event, src_ip, dst_ip, dst_mac, src_mac, out_port, router_state, ip_proto=None, reverse=False):
     """Install a flow entry for the destination IP (optionally match protocol). reverse flag for logging only."""
     if reverse:
         log.info("[FLOW-REVERSE] Installing reverse flow: dst=%s on router=%s", dst_ip, router_state.name)
@@ -770,6 +776,7 @@ def install_flow(event, dst_ip, dst_mac, src_mac, out_port, router_state, ip_pro
     msg = of.ofp_flow_mod()
     msg.match.dl_type = ethernet.IP_TYPE
     msg.match.nw_dst = IPAddr(dst_ip)
+    msg.match.nw_src = IPAddr(src_ip)
 
     if ip_proto is not None:
         try:
