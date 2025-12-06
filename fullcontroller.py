@@ -548,6 +548,7 @@ def handle_ip_packet(ip_packet, packet, packet_in, event, router_state):
         msg = of.ofp_flow_mod()
         msg.match.dl_type = ethernet.IP_TYPE
         msg.match.nw_dst = ip_packet.dstip
+        msg.match.tp_dst = tp_dst
         if ip_packet.protocol:
             msg.match.nw_proto = ip_packet.protocol
         msg.priority = 50000   # high priority
@@ -648,11 +649,14 @@ def forward_ip_packet(packet_in, event, dst_ip, next_hop, router_state, ip_packe
     # Extract info for flows
     ip_proto = None
     src_ip_str = None
+    dst_port = None
     eth_src = None
     in_port = None
     if ip_packet is not None:
         ip_proto = ip_packet.protocol
         src_ip_str = str(ip_packet.srcip)
+        if ip_proto in [6, 17] and hasattr(ip_packet, 'payload'):
+            dst_port = ip_packet.payload.dstport
     if packet is not None:
         eth_src = packet.src
     if src_ip_str and src_ip_str in router_state.ip_to_port:
@@ -661,10 +665,10 @@ def forward_ip_packet(packet_in, event, dst_ip, next_hop, router_state, ip_packe
     # Install forward flow (match dl_type, nw_dst, nw_src, optionally nw_proto)
     if src_ip_str:
         install_flow(event, src_ip=src_ip_str, dst_ip=dst_ip, dst_mac=dst_mac, src_mac=src_mac,
-                     out_port=out_port, router_state=router_state, ip_proto=ip_proto)
+                     out_port=out_port, router_state=router_state, ip_proto=ip_proto, dst_port=dst_port)
     else:
         install_flow(event, src_ip=None, dst_ip=dst_ip, dst_mac=dst_mac, src_mac=src_mac,
-                     out_port=out_port, router_state=router_state, ip_proto=ip_proto)
+                     out_port=out_port, router_state=router_state, ip_proto=ip_proto, dst_port=dst_port)
     
     # Install reverse flow: packets destined to src_ip should be sent back
     if src_ip_str and eth_src and in_port:
@@ -682,6 +686,7 @@ def forward_ip_packet(packet_in, event, dst_ip, next_hop, router_state, ip_packe
                     out_port=in_port,
                     router_state=router_state,
                     ip_proto=ip_proto,
+                    dst_port=dst_port,
                     reverse=True
                 )
             else:
@@ -766,7 +771,7 @@ def send_icmp_unreachable(ip_packet, packet, packet_in, event, router_state):
 # FLOW MOD
 # ==============================================
 
-def install_flow(event, src_ip, dst_ip, dst_mac, src_mac, out_port, router_state, ip_proto=None, reverse=False):
+def install_flow(event, src_ip, dst_ip, dst_mac, src_mac, out_port, router_state, ip_proto=None, dst_port=None, reverse=False):
     """Install a flow entry for the destination IP (optionally match protocol). reverse flag for logging only."""
     if reverse:
         log.info("[FLOW-REVERSE] Installing reverse flow: dst=%s on router=%s", dst_ip, router_state.name)
@@ -784,6 +789,10 @@ def install_flow(event, src_ip, dst_ip, dst_mac, src_mac, out_port, router_state
             log.info("[FLOW] Matching protocol nw_proto=%s", ip_proto)
         except Exception:
             log.debug("[FLOW] Could not set nw_proto match (value: %s)" % str(ip_proto))
+
+        if dst_port is not None and ip_proto in [6, 17]:
+            msg.match.tp_dst = int(dst_port)
+            log.info("[FLOW] Matching destination port tp_dst=%s", dst_port)
 
     msg.idle_timeout = 30
     msg.hard_timeout = 60
